@@ -19,8 +19,16 @@ package org.springframework.http.codec.multipart;
 import java.io.File;
 import java.io.IOException;
 import java.nio.channels.ReadableByteChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Test;
@@ -32,6 +40,7 @@ import reactor.test.StepVerifier;
 
 import org.springframework.core.ResolvableType;
 import org.springframework.core.codec.DecodingException;
+import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferUtils;
@@ -199,6 +208,64 @@ public class SynchronossPartHttpMessageReaderTests extends AbstractLeakCheckingT
 		);
 	}
 
+	@Test  // CVE-2026-22740
+	void discardedPartsAreDeleted() throws IOException {
+		// The parts of this reader are stored in Synchronoss' default temporary folder
+		Path storageDirectory = Paths.get(System.getProperty("java.io.tmpdir"), "nio-file-upload");
+		Set<Path> filesBefore = listFiles(storageDirectory);
+
+		SynchronossPartHttpMessageReader synchronossReader = new SynchronossPartHttpMessageReader();
+		MultipartHttpMessageReader multipartReader = new MultipartHttpMessageReader(synchronossReader);
+		byte[] content = new byte[synchronossReader.getMaxInMemorySize() * 2];
+		MultipartBodyBuilder partsBuilder = new MultipartBodyBuilder();
+		partsBuilder.part("filePart", new ByteArrayResource(content)).filename("large.bin");
+		partsBuilder.part("textPart", "sample-text");
+		ServerHttpRequest request = generateMultipartRequest(partsBuilder);
+
+		DataBuffer joined = DataBufferUtils.join(request.getBody()).block(Duration.ofSeconds(5));
+		byte[] body = new byte[joined.readableByteCount()];
+		joined.read(body);
+		DataBufferUtils.release(joined);
+
+		// Fail the request inside the second part: the first part is complete and stored on disk
+		int cut = new String(body, StandardCharsets.ISO_8859_1).indexOf("sample-text");
+		assertThat(cut).isPositive();
+		Set<Path> storedFiles = new HashSet<>();
+		Flux<DataBuffer> truncatedBody = Flux.concat(
+				Flux.range(0, (cut + 4095) / 4096).map(i ->
+						this.bufferFactory.wrap(Arrays.copyOfRange(body, i * 4096, Math.min(cut, (i + 1) * 4096)))),
+				Mono.defer(() -> {
+					try {
+						storedFiles.addAll(listFiles(storageDirectory));
+					}
+					catch (IOException ex) {
+						return Mono.error(ex);
+					}
+					storedFiles.removeAll(filesBefore);
+					return Mono.error(new IllegalStateException("connection reset"));
+				}));
+		ServerHttpRequest truncatedRequest = MockServerHttpRequest.post("/")
+				.contentType(request.getHeaders().getContentType())
+				.body(truncatedBody);
+
+		StepVerifier.create(multipartReader.readMono(PARTS_ELEMENT_TYPE, truncatedRequest, emptyMap()))
+				.expectError()
+				.verify(Duration.ofSeconds(5));
+
+		assertThat(storedFiles).isNotEmpty();
+		assertThat(storedFiles).noneMatch(Files::exists);
+	}
+
+	private static Set<Path> listFiles(Path directory) throws IOException {
+		Set<Path> result = new HashSet<>();
+		if (Files.isDirectory(directory)) {
+			try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
+				stream.forEach(result::add);
+			}
+		}
+		return result;
+	}
+
 	private void testMultipartExceptions(
 			Consumer<SynchronossPartHttpMessageReader> configurer, Consumer<Throwable> assertions) {
 
@@ -214,7 +281,10 @@ public class SynchronossPartHttpMessageReaderTests extends AbstractLeakCheckingT
 		MultipartBodyBuilder partsBuilder = new MultipartBodyBuilder();
 		partsBuilder.part("filePart", new ClassPathResource("org/springframework/http/codec/multipart/foo.txt"));
 		partsBuilder.part("textPart", "sample-text");
+		return generateMultipartRequest(partsBuilder);
+	}
 
+	private ServerHttpRequest generateMultipartRequest(MultipartBodyBuilder partsBuilder) {
 		MockClientHttpRequest outputMessage = new MockClientHttpRequest(HttpMethod.POST, "/");
 		new MultipartHttpMessageWriter()
 				.write(Mono.just(partsBuilder.build()), null, MediaType.MULTIPART_FORM_DATA, outputMessage, null)
